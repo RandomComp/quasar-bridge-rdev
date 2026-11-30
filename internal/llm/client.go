@@ -1,0 +1,389 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+type Message struct {
+	Role       string     `json:"role"`
+	Content    string     `json:"content"`
+	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string     `json:"tool_call_id,omitempty"`
+	// Preserve reasoning and other Responses items only for this tool loop.
+	// They are deliberately absent from the Chat Completions wire format.
+	responseOutput []jsontext.Value
+}
+type ToolCall struct {
+	ID       string       `json:"id"`
+	Type     string       `json:"type"`
+	Function FunctionCall `json:"function"`
+}
+type FunctionCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+type Tool struct {
+	Type     string   `json:"type"`
+	Function Function `json:"function"`
+}
+type Function struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Parameters  map[string]any `json:"parameters"`
+}
+type Client struct {
+	BaseURL         string
+	Model           string
+	APIKey          string
+	API             string
+	ReasoningEffort string
+	MaxOutputTokens int
+	HostedTools     []string
+	ChatParameters  map[string]any
+	HTTP            *http.Client
+	// RetryTransient retries 5xx, 429 and transport failures once or twice.
+	// Compatibility probing keeps it off: it must see the first answer.
+	RetryTransient bool
+	// AccessToken supplies renewable subscription credentials for the ChatGPT API.
+	// APIKey is never used in this mode.
+	AccessToken func(context.Context) (string, error)
+}
+
+var serviceMarkup = regexp.MustCompile(`(?i)(?:</?[|｜]|<\s*/?\s*(?:[\w.-]+:)?(?:(?:tool_calls?|function_calls?|tool_responses?|tool_results?|think(?:ing)?|analysis|reasoning(?:_content)?)\b|(?:function|parameter|invoke)(?:\s*=|\s+|\s*>|$)))`)
+
+// ValidateAnswer rejects service markup rather than speaking unexecuted calls
+// or internal reasoning. Structured planning bypasses this speech check.
+func ValidateAnswer(text string) error {
+	if serviceMarkup.MatchString(text) {
+		return errors.New("LLM returned service markup instead of a final answer")
+	}
+	return nil
+}
+
+// ValidateChatParameters protects the request fields controlled by the bridge.
+// Parameter values are validated by the configured API.
+func ValidateChatParameters(parameters map[string]any) error {
+	for key := range parameters {
+		switch key {
+		case "temperature", "max_tokens", "max_completion_tokens", "response_format", "chat_template_kwargs", "reasoning_effort", "reasoning", "include_reasoning":
+		default:
+			return errors.New("unsupported LLM chat parameter")
+		}
+	}
+	return nil
+}
+
+func (c *Client) Complete(ctx context.Context, messages []Message, structured bool) (string, error) {
+	m, err := c.chat(ctx, messages, structured, nil)
+	if err != nil {
+		return "", err
+	}
+	if len(m.ToolCalls) > 0 {
+		return "", errors.New("unexpected tool call in plain completion")
+	}
+	return strings.TrimSpace(m.Content), nil
+}
+func (c *Client) Chat(ctx context.Context, messages []Message, tools []Tool) (Message, error) {
+	return c.chat(ctx, messages, false, tools)
+}
+
+// chat repeats transient failures: a pinned provider can hiccup with 502, and a
+// 200 answer occasionally arrives empty. Streaming ChatGPT requests are not
+// retried.
+func (c *Client) chat(ctx context.Context, messages []Message, structured bool, tools []Tool) (Message, error) {
+	attempts := 1
+	if c.RetryTransient && c.API != "chatgpt" {
+		attempts = 3
+	}
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if attempt > 1 {
+			timer := time.NewTimer(time.Duration(300*(attempt-1)) * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return Message{}, lastErr
+			case <-timer.C:
+			}
+		}
+		m, err := c.chatOnce(ctx, messages, structured, tools)
+		if err == nil {
+			return m, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil || !retryableLLM(err) {
+			return Message{}, err
+		}
+	}
+	return Message{}, lastErr
+}
+
+func (c *Client) chatOnce(ctx context.Context, messages []Message, structured bool, tools []Tool) (Message, error) {
+	if err := ValidateChatParameters(c.ChatParameters); err != nil {
+		return Message{}, err
+	}
+	var m Message
+	var err error
+	switch c.API {
+	case "", "chat_completions":
+		m, err = c.chatCompletions(ctx, messages, structured, tools)
+	case "responses", "chatgpt":
+		if len(c.ChatParameters) > 0 {
+			return Message{}, errors.New("LLM chat parameters require chat_completions API")
+		}
+		m, err = c.responses(ctx, messages, structured, tools)
+	default:
+		return Message{}, errors.New("unsupported LLM API")
+	}
+	if err != nil {
+		return Message{}, err
+	}
+	if !structured && len(m.ToolCalls) == 0 {
+		if err := ValidateAnswer(m.Content); err != nil {
+			// Пишем, что именно вернула модель и в каком запросе: без этого
+			// markup-ответ невозможно объяснить.
+			slog.Warn("llm_markup_answer", "body", shortenBody(m.Content))
+			slog.Warn("llm_markup_request",
+				"tool_choice", requestToolChoice(tools),
+				"tools", len(tools),
+				"messages", len(messages),
+				"tail", messageTail(messages),
+				"parameters", chatParameterKeys(c.ChatParameters))
+			return Message{}, err
+		}
+	}
+	return m, nil
+}
+
+func (c *Client) chatCompletions(ctx context.Context, messages []Message, structured bool, tools []Tool) (Message, error) {
+	request := map[string]any{
+		"model": c.Model, "messages": messages, "stream": false,
+		"temperature": 0, "max_tokens": 1024,
+		"chat_template_kwargs": map[string]any{"enable_thinking": false},
+	}
+	if structured {
+		request["response_format"] = map[string]string{"type": "json_object"}
+	}
+	for key, value := range c.ChatParameters {
+		if key == "response_format" && !structured {
+			continue
+		}
+		if value == nil {
+			delete(request, key)
+		} else {
+			request[key] = value
+		}
+	}
+	if len(tools) > 0 {
+		request["tools"] = tools
+		request["tool_choice"] = "auto"
+		// Параллельные вызовы разрешены: модель часто просит сразу два
+		// инструмента (например, настроение и показ ответа), и провайдер
+		// отвечает 502 «некорректный вызов инструмента», если их запретить.
+		request["parallel_tool_calls"] = true
+	}
+	data, err := c.post(ctx, "/chat/completions", request)
+	if err != nil {
+		return Message{}, err
+	}
+	var result struct {
+		Choices []struct {
+			Message      Message `json:"message"`
+			FinishReason string  `json:"finish_reason"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(data, &result); err != nil {
+		return Message{}, errors.New("invalid LLM response")
+	}
+	if len(result.Choices) == 0 || (strings.TrimSpace(result.Choices[0].Message.Content) == "" && len(result.Choices[0].Message.ToolCalls) == 0) {
+		// Пустой ответ провайдера раньше был невидим: пользователю доставалась
+		// только общая фраза. Пишем, что именно вернул провайдер.
+		finish := ""
+		if len(result.Choices) > 0 {
+			finish = result.Choices[0].FinishReason
+		}
+		slog.Warn("llm_empty_answer", "choices", len(result.Choices), "finish_reason", finish, "body", shortenBody(string(data)))
+		return Message{}, errLLMNoAnswer
+	}
+	if result.Choices[0].FinishReason == "length" {
+		return Message{}, errors.New("LLM answer exceeded token budget")
+	}
+	m := result.Choices[0].Message
+	m.Role = "assistant"
+	return m, nil
+}
+
+// errLLMTransport marks network-level failures that are safe to retry.
+var errLLMTransport = errors.New("LLM transport failed")
+
+// shortenBody отдаёт начало тела ответа провайдера для журнала: без него
+// пустой ответ невозможно объяснить. Режем по границе руны, чтобы не порвать
+// кириллицу.
+// requestToolChoice повторяет то, что уходит провайдеру в поле tool_choice.
+func requestToolChoice(tools []Tool) string {
+	if len(tools) == 0 {
+		return "none"
+	}
+	return "auto"
+}
+
+// messageTail перечисляет роли последних сообщений: по ним видно, какой это
+// раунд — первый ответ, ответ после результата инструмента и так далее.
+func messageTail(messages []Message) string {
+	const tail = 4
+	start := 0
+	if len(messages) > tail {
+		start = len(messages) - tail
+	}
+	roles := make([]string, 0, tail)
+	for _, message := range messages[start:] {
+		role := message.Role
+		if len(message.ToolCalls) > 0 {
+			role += "(calls)"
+		}
+		roles = append(roles, role)
+	}
+	return strings.Join(roles, ",")
+}
+
+// chatParameterKeys перечисляет переданные параметры чата: их набор меняет
+// режим шаблона модели и, как следствие, разбор вызовов инструментов.
+func chatParameterKeys(parameters map[string]any) string {
+	keys := make([]string, 0, len(parameters))
+	for key := range parameters {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return strings.Join(keys, ",")
+}
+
+func shortenBody(body string) string {
+	const limit = 400
+	if len(body) <= limit {
+		return body
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	return body[:cut] + "…"
+}
+
+// errLLMNoAnswer marks an empty completion: providers occasionally answer 200
+// with no content, and a retry usually returns a normal answer.
+var errLLMNoAnswer = errors.New("LLM returned no answer")
+
+// post performs one request. Transient failures are retried in chat, which also
+// covers empty answers.
+func (c *Client) post(ctx context.Context, path string, request any) ([]byte, error) {
+	return c.postOnce(ctx, path, request)
+}
+
+// retryableLLM reports failures worth repeating: provider hiccups and empty
+// answers. Client errors stay as they are.
+func retryableLLM(err error) bool {
+	if errors.Is(err, errLLMTransport) || errors.Is(err, errLLMNoAnswer) {
+		return true
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode == http.StatusTooManyRequests || httpErr.StatusCode >= 500
+	}
+	return false
+}
+
+func (c *Client) postOnce(ctx context.Context, path string, request any) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	baseURL, apiKey := c.BaseURL, c.APIKey
+	if c.API == "chatgpt" {
+		if baseURL != "" && strings.TrimRight(baseURL, "/") != "https://api.openai.com/v1" {
+			return nil, errors.New("ChatGPT requires the official OpenAI endpoint")
+		}
+		baseURL = "https://api.openai.com/v1"
+		if c.AccessToken == nil {
+			return nil, errors.New("ChatGPT sign-in is required")
+		}
+		var err error
+		apiKey, err = c.AccessToken(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("ChatGPT sign-in: %w", ctx.Err())
+			}
+			return nil, errors.New("ChatGPT sign-in unavailable; check credentials or sign in again")
+		}
+		if strings.TrimSpace(apiKey) == "" {
+			return nil, errors.New("ChatGPT sign-in is required")
+		}
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return nil, errors.New("cannot encode LLM request")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(baseURL, "/")+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, errors.New("invalid LLM endpoint")
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	if c.API == "chatgpt" {
+		req.Header.Set("Accept", "text/event-stream")
+		// An OAuth credential is valid only for this endpoint. A redirect must not
+		// forward it or turn an inference request into a different operation.
+		clone := *hc
+		clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		hc = &clone
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("LLM transport: %w", ctx.Err())
+		}
+		return nil, errLLMTransport
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		if c.API == "chatgpt" {
+			return nil, chatGPTHTTPError(resp)
+		}
+		return nil, llmHTTPError(resp)
+	}
+	if c.API == "chatgpt" {
+		data, err := readResponseStream(resp.Body)
+		if err != nil && ctx.Err() != nil {
+			return nil, fmt.Errorf("LLM transport: %w", ctx.Err())
+		}
+		return data, err
+	}
+	const maxResponseBytes = 2 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("LLM transport: %w", ctx.Err())
+		}
+		return nil, errors.New("cannot read LLM response")
+	}
+	if len(data) > maxResponseBytes {
+		return nil, errors.New("LLM response exceeded size limit")
+	}
+	return data, nil
+}
