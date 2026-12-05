@@ -32,6 +32,7 @@ import (
 	"quasarbridge/internal/llm"
 	"quasarbridge/internal/update"
 	"quasarbridge/internal/wire"
+	"quasarbridge/internal/yandex"
 )
 
 func main() {
@@ -275,6 +276,31 @@ func main() {
 		// Таймер при истечении отправляет промпт на колонку локальным Glagol:
 		// дальше он идёт как обычный TextInput через мост.
 		tools.SendText = glagol.New().SendText
+		if cfg.AssistantTools.Weather {
+			// Клиент Алисы читает токен станции и создаётся при первом
+			// запросе погоды, чтобы не трогать сеть на старте.
+			var yandexMu sync.Mutex
+			var yandexClient *yandex.Client
+			askAlice := func(ctx context.Context, text string) (string, error) {
+				yandexMu.Lock()
+				if yandexClient == nil {
+					client, err := yandex.NewSpeaker(*speakerConfig, cfg.AssistantTools.Timezone)
+					if err != nil {
+						yandexMu.Unlock()
+						return "", err
+					}
+					yandexClient = client
+				}
+				client := yandexClient
+				yandexMu.Unlock()
+				return client.Query(ctx, text)
+			}
+			weather := &assistant.WeatherService{Alice: askAlice}
+			if cfg.AssistantTools.WeatherAPIKey != "" {
+				weather.API = assistant.NewWeatherAPI(cfg.AssistantTools.WeatherAPIKey, cfg.AssistantTools.WeatherAPI, cfg.AssistantTools.WeatherLat, cfg.AssistantTools.WeatherLon)
+			}
+			tools.Weather = weather
+		}
 		if airPlay != nil {
 			tools.AirPlay = airPlay
 		}
@@ -291,6 +317,9 @@ func main() {
 		slog.Error("routing rejected", "error", err)
 		os.Exit(1)
 	}
+	// «Умный режим» помнит последнее состояние между перезапусками.
+	engine.SmartModeFile = filepath.Join(filepath.Dir(*path), "smart_mode")
+	engine.LoadSmartMode()
 	if *query != "" || *check || *route != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
 		defer cancel()

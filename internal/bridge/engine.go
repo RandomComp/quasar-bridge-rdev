@@ -71,8 +71,9 @@ type Engine struct {
 	dialogueOnce  sync.Once
 	routing       atomic.Pointer[RoutingPolicy]
 	// smartMode keeps the sticky route chosen by "включи умный режим".
-	// It lives in memory only and resets to Yandex routing on restart.
-	smartMode atomic.Bool
+	// Its last state is stored in SmartModeFile and restored on startup.
+	smartMode     atomic.Bool
+	SmartModeFile string
 }
 
 // DefaultSystemPrompt is the persona used when the configuration does not
@@ -283,6 +284,20 @@ func containsOne(text string, needles []string) bool {
 	}
 	return false
 }
+
+// SetSmartMode включает или выключает «умный режим» без голосовой команды.
+// main вызывает его только при старте, чтобы не перебивать голосовое
+// «вернись» сменой конфига.
+func (e *Engine) setSmartMode(on bool) {
+	e.smartMode.Store(on)
+	e.saveSmartMode(on)
+}
+
+// SmartMode сообщает текущее состояние «умного режима».
+func (e *Engine) SmartMode() bool {
+	return e.smartMode.Load()
+}
+
 func (e *Engine) SetRouting(cfg RoutingConfig) error {
 	p, err := CompileRouting(cfg)
 	if err != nil {
@@ -345,7 +360,7 @@ func (e *Engine) Decide(ctx context.Context, text string) (decision RouteDecisio
 		return RouteDecision{Route: "playback", Source: "playback"}
 	}
 	if command := SmartModeCommand(text); command != "" {
-		e.smartMode.Store(command == SmartModeOn)
+		e.setSmartMode(command == SmartModeOn)
 		return RouteDecision{Route: "smart_mode", Source: "smart_mode_" + command}
 	}
 	// The sticky mode wins over static rules and the classifier: while it is

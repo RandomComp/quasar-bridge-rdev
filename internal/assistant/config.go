@@ -10,46 +10,56 @@ import (
 )
 
 type Config struct {
-	MCPServers       []MCPServerConfig `json:"mcp_servers,omitempty"`
-	Enabled          bool              `json:"enabled"`
-	Web              bool              `json:"web"`
-	WebSearch        bool              `json:"web_search"`
-	SearchLimit      int               `json:"search_limit"`
-	Mood             bool              `json:"mood"`
-	MoodFile         string            `json:"mood_file,omitempty"`
-	Display          bool              `json:"display"`
-	DisplayFile      string            `json:"display_file,omitempty"`
-	Draw             bool              `json:"draw"`
-	DrawFile         string            `json:"draw_file,omitempty"`
-	Timer            bool              `json:"timer"`
-	TimerFile        string            `json:"timer_file,omitempty"`
-	Volume           bool              `json:"volume"`
-	VolumeStep       int               `json:"volume_step,omitempty"`
-	VolumeStateFile  string            `json:"volume_state_file,omitempty"`
-	Brightness       bool              `json:"brightness"`
-	BrightnessFile   string            `json:"brightness_file,omitempty"`
-	BrightnessStep   int               `json:"brightness_step,omitempty"`
-	Bluetooth        bool              `json:"bluetooth"`
-	BluetoothVolume  bool              `json:"bluetooth_volume"`
-	BluetoothMic     bool              `json:"bluetooth_mic"`
-	History          bool              `json:"history"`
-	Time             bool              `json:"time"`
-	Updates          bool              `json:"updates"`
-	Configuration    bool              `json:"configuration"`
-	PlaySound        bool              `json:"play_sound"`
-	LocalMusic       bool              `json:"local_music"`
-	LocalMusicScript string            `json:"local_music_script,omitempty"`
-	MusicBaseURL     string            `json:"music_base_url,omitempty"`
-	MusicHistoryFile string            `json:"music_history_file,omitempty"`
-	LastFMAPIKey     string            `json:"lastfm_api_key,omitempty"`
-	LastFMProxy      string            `json:"lastfm_proxy,omitempty"`
-	Timezone         string            `json:"timezone"`
-	MaxRounds        int               `json:"max_rounds"`
-	MaxCalls         int               `json:"max_calls"`
-	WebTimeoutMS     int               `json:"web_timeout_ms"`
-	WebMaxBytes      int               `json:"web_max_bytes"`
-	WebMaxChars      int               `json:"web_max_chars"`
-	HistoryMaxScanMB int               `json:"history_max_scan_mb"`
+	MCPServers      []MCPServerConfig `json:"mcp_servers,omitempty"`
+	Enabled         bool              `json:"enabled"`
+	Web             bool              `json:"web"`
+	WebSearch       bool              `json:"web_search"`
+	SearchLimit     int               `json:"search_limit"`
+	Mood            bool              `json:"mood"`
+	MoodFile        string            `json:"mood_file,omitempty"`
+	Display         bool              `json:"display"`
+	DisplayFile     string            `json:"display_file,omitempty"`
+	Draw            bool              `json:"draw"`
+	DrawFile        string            `json:"draw_file,omitempty"`
+	Timer           bool              `json:"timer"`
+	TimerFile       string            `json:"timer_file,omitempty"`
+	Volume          bool              `json:"volume"`
+	VolumeStep      int               `json:"volume_step,omitempty"`
+	VolumeStateFile string            `json:"volume_state_file,omitempty"`
+	Brightness      bool              `json:"brightness"`
+	BrightnessFile  string            `json:"brightness_file,omitempty"`
+	BrightnessStep  int               `json:"brightness_step,omitempty"`
+	Bluetooth       bool              `json:"bluetooth"`
+	BluetoothVolume bool              `json:"bluetooth_volume"`
+	BluetoothMic    bool              `json:"bluetooth_mic"`
+	History         bool              `json:"history"`
+	Time            bool              `json:"time"`
+	Weather         bool              `json:"weather"`
+	// WeatherAPIKey включает официальный API Яндекс Погоды. Без ключа
+	// инструмент спрашивает Алису, как раньше.
+	WeatherAPIKey string `json:"weather_api_key,omitempty"`
+	// WeatherAPI выбирает протокол: rest (v2 forecast), graphql (v3,
+	// только поля бесплатной роли) или graphql-full (v3, все поля).
+	WeatherAPI string `json:"weather_api,omitempty"`
+	// WeatherLat/WeatherLon — координаты по умолчанию для запросов без места.
+	WeatherLat       *float64 `json:"weather_lat,omitempty"`
+	WeatherLon       *float64 `json:"weather_lon,omitempty"`
+	Updates          bool     `json:"updates"`
+	Configuration    bool     `json:"configuration"`
+	PlaySound        bool     `json:"play_sound"`
+	LocalMusic       bool     `json:"local_music"`
+	LocalMusicScript string   `json:"local_music_script,omitempty"`
+	MusicBaseURL     string   `json:"music_base_url,omitempty"`
+	MusicHistoryFile string   `json:"music_history_file,omitempty"`
+	LastFMAPIKey     string   `json:"lastfm_api_key,omitempty"`
+	LastFMProxy      string   `json:"lastfm_proxy,omitempty"`
+	Timezone         string   `json:"timezone"`
+	MaxRounds        int      `json:"max_rounds"`
+	MaxCalls         int      `json:"max_calls"`
+	WebTimeoutMS     int      `json:"web_timeout_ms"`
+	WebMaxBytes      int      `json:"web_max_bytes"`
+	WebMaxChars      int      `json:"web_max_chars"`
+	HistoryMaxScanMB int      `json:"history_max_scan_mb"`
 }
 
 func DefaultConfig() Config {
@@ -64,6 +74,23 @@ func (c Config) Validate() error {
 	}
 	if err := validateMCP(c.MCPServers); err != nil {
 		return err
+	}
+	switch c.WeatherAPI {
+	case "", "graphql", "graphql-full", "rest":
+	default:
+		return errors.New("assistant_tools.weather_api must be rest, graphql or graphql-full")
+	}
+	if (c.WeatherLat == nil) != (c.WeatherLon == nil) {
+		return errors.New("assistant_tools.weather_lat and weather_lon must be set together")
+	}
+	if c.WeatherLat != nil && (*c.WeatherLat < -90 || *c.WeatherLat > 90) {
+		return errors.New("assistant_tools.weather_lat must be between -90 and 90")
+	}
+	if c.WeatherLon != nil && (*c.WeatherLon < -180 || *c.WeatherLon > 180) {
+		return errors.New("assistant_tools.weather_lon must be between -180 and 180")
+	}
+	if strings.ContainsAny(c.WeatherAPIKey, " \t\r\n") {
+		return errors.New("assistant_tools.weather_api_key must not contain whitespace")
 	}
 	if strings.Contains(c.MoodFile, "..") {
 		return errors.New("assistant_tools.mood_file must not contain ..")

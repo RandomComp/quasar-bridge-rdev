@@ -46,6 +46,9 @@ type Tools struct {
 	// примет его как обычный текстовый запрос и отправит в мост. Так таймер
 	// выполняет отложенный промпт. Подставляет main.
 	SendText func(context.Context, string) error
+	// Weather ищет погоду через официальный API или Алису и кэширует
+	// разобранный ответ на час. Подставляет main.
+	Weather *WeatherService
 	// deferred — действие, которое выполнится при истечении таймера.
 	deferred deferredTimers
 }
@@ -146,6 +149,9 @@ func (t *Tools) Definitions() []llm.Tool {
 	if t.Config.BluetoothMic {
 		tools = append(tools, bluetoothMicDefinition())
 	}
+	if t.Config.Weather && t.Weather != nil {
+		tools = append(tools, weatherDefinition())
+	}
 	if t.Config.Mood {
 		tools = append(tools, definition("set_mood",
 			"Показать твоё настроение на экране колонки. Вызывай его обязательно ровно один раз на каждый свой ответ нейросети, даже когда эмоций нет — тогда настроение neutral. В ответе вызов не упоминай. Выбирай по состоянию собеседника и смыслу ответа: neutral — обычный спокойный ответ без эмоций; happy — радость, удача, одобрение, шутка, хорошие новости; love — благодарность, тепло, нежность, симпатия, поддержка; sad — собеседник расстроен, нужна поддержка или сочувствие; angry — собеседник грубит, обвиняет, раздражён или недоволен тобой; surprised — неожиданный факт, странность, удивление; drinked — шутливое «захмелел»: годится для шуток про выпивку и развязного весёлого настроения.",
@@ -198,6 +204,8 @@ func (t *Tools) Call(ctx context.Context, name, args string) (any, error) {
 		return t.playMusic(ctx, args)
 	case name == "play_sound" && t.Config.PlaySound:
 		return playSound(ctx, args)
+	case name == "weather" && t.Config.Weather && t.Weather != nil:
+		return t.weather(ctx, args)
 	case name == "set_mood" && t.Config.Mood:
 		return t.setMood(args)
 	case name == "show_display" && t.Config.Display:
