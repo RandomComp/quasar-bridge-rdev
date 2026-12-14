@@ -3,7 +3,7 @@ module quasarbridge
 go 1.27.3
 
 require (
-	github.com/coder/websocket v1.8.15
+	github.com/coder/websocket v1.8.16
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/skrashevich/quasar-go-genproto v0.3.0
 	github.com/skrashevich/station-airplay v0.2.2
